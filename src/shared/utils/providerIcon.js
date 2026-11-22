@@ -23,6 +23,11 @@ const ICON_ALIASES = {
   "arena-ai": "arena-ai",
   arena: "arena-ai",
   lmsys: "arena-ai",
+  freepi: "freepi.svg",
+  fp: "freepi.svg",
+  "free-pi": "freepi.svg",
+  venice: "venice",
+  "venice-ai": "venice",
 };
 
 const TYPE_PREFIX_ALIASES = {

@@ -1,3 +1,77 @@
+# v0.1.0 (2026-11-21)
+
+### Features & Hardening — Antigravity Direct HTTP Native Safe Architecture
+
+- **Antigravity Direct HTTP Safe Recipe & Native TLS Impersonation**:
+  - Implemented `open-sse/services/antigravityTlsClient.js` delivering Chrome 133 BoringSSL TLS 1.3 ClientHello with GREASE extension and Google cipher suite via `wreq-js`, matching official desktop Antigravity IDE and `language_server.exe` native fingerprints.
+  - Added connection proxy support and LRU TLS session caching (`MAX_TLS_SESSIONS = 32`) to prevent native memory leaks while providing graceful fail-open resilience to native `fetch`.
+  - Injected official `Client-Metadata` headers (`ideType: "ANTIGRAVITY"`, `ideName: "antigravity"`, `pluginType: "GEMINI"`, `ideVersion: "2.32.1"`), canonical `x-goog-user-project: aicode-consumers`, and `x-request-source: local` into `buildHeaders()` in `open-sse/executors/antigravity.js`.
+  - Enforced canonical `project: "aicode-consumers"`, native `requestId` format, and stripped `requestType: "agent"` on chat path in `transformRequest` to prevent Google edge fake 429 RESOURCE_EXHAUSTED.
+  - Implemented proactive quota monitoring engine `open-sse/services/antigravityQuotaMonitor.js` querying `v1internal:retrieveUserQuotaSummary` with 120s TTL caching; automatically skips connections with remaining quota `<= 2%` before hitting Google rate limits to protect accounts from abuse flags.
+  - Fixed leftover internal staging domain `daily-cloudcode-pa.googleapis.com` to production `cloudcode-pa.googleapis.com` in `src/lib/usage/antigravityTier.js`.
+  - Added comprehensive test suite `tests/unit/antigravity-direct-http-safe-recipe.test.mjs` (4/4 PASS).
+
+### Bug Fixes — False "Cross-origin request blocked" Behind Tunnels / Reverse Proxies
+
+- **Fixed the origin gate rejecting legitimate dashboard POSTs whenever X Router sits behind a proxy that rewrites `Host`** (abc-tunnel, cloudflared, ngrok, nginx `proxy_set_header Host`), in `src/middleware.js`.
+  - Symptom: connecting the Muse (Meta Model API) provider failed instantly with `Connection Failed — Cross-origin request blocked`; the same 403 hit every mutating `/api/*` call (OAuth poll/exchange, provider save, key rotation, settings).
+  - Cause: the gate derived "our own host" only from `x-forwarded-host` / `host` and compared it to the browser `Origin`. A tunnel terminates TLS and forwards to the loopback port, so `Host` arrives as `127.0.0.1:<port>` while `Origin` is the public hostname — a permanent mismatch.
+  - Fix: `Sec-Fetch-Site: same-origin | same-site | none` is now accepted as browser-attested same-site proof before any host comparison. Browsers forbid scripts from forging `Sec-Fetch-*`, so a cross-site page still cannot pass; `cross-site` remains hard-blocked, including when an attacker scripts a self-consistent `Origin`.
+  - Hardened the fallback path for clients that send no `Sec-Fetch-Site`: the allowlist now also matches the first entry of a comma-separated `x-forwarded-host` chain and the hostname of the configured public origin (`BASE_URL`, `PUBLIC_BASE_URL`, `NEXT_PUBLIC_BASE_URL`, `APP_URL`, `SITE_URL`, `NEXTAUTH_URL`), with malformed values ignored instead of throwing.
+  - Non-browser callers (no `Origin`, no `Sec-Fetch-Site`) and `/api/auth/*` keep passing untouched; `/v1/*` stays out of the matcher so API-key CORS consumers are unaffected.
+- **Added regression suite** `tests/unit/middleware-origin-gate.test.js` (10 cases): tunnel host-mismatch allowed, cross-site blocked with spoofed and unspoofed origins, env allowlist, forwarded-host chain, no-header non-browser client, read-only requests, and auth-endpoint exemption. 10/10 PASS.
+- **Parity:** the same gate is mirrored in `go-migration/src/middleware.js` so the Go port does not reintroduce the bug.
+
+### Features & Fixes — Venice.ai Free Provider & Antigravity Safe Architecture Protections
+
+- **Venice.ai provider integration**:
+  - Integrated `venice` as a dedicated free no-auth provider (`open-sse/providers/registry/venice.js`, `open-sse/executors/venice.js`, `src/sse/services/auth.js`, `src/app/api/models/test/ping.js`, `src/app/api/providers/[id]/models/route.js`, `src/shared/utils/providerIcon.js`).
+  - Added support for 6 free un-authenticated models (`deepseek-v4-1-flash-uncensored`, `olafangensan-glm-4.7-flash-heretic`, `venice-uncensored-1-2`, `qwen3-coder-480b-a35b-instruct-turbo`, `nvidia-nemotron-3-nano-30b-a3b`, `nvidia-nemotron-3-ultra-550b-a55b`).
+  - Integrated client attestation token minting via `wreq-js` Chrome 133 TLS impersonation, automatic proxy rotation from local proxy pool or user proxy file (`VENICE_PROXY_FILE`), and NDJSON-to-SSE stream conversion.
+- **Antigravity Shield safe architecture & anti-ban protections**:
+  - Pinned all Antigravity endpoints to official production `https://cloudcode-pa.googleapis.com` in `open-sse/providers/shared.js`, `open-sse/providers/registry/antigravity.js`, and `open-sse/services/projectId.js`, completely eliminating access to Google internal staging domains (`daily-cloudcode-pa.googleapis.com`) that triggered edge security bans.
+  - Standardized project ID fallback to Google's official consumer identifier `aicode-consumers` in `open-sse/executors/antigravity.js` and `open-sse/services/projectId.js`, replacing non-existent synthetic project hashes (`cloudaicompanion-proj-[hash]`).
+  - Removed aggressive `:onboardUser` polling loops on HTTP 403 errors in `src/sse/handlers/chat.js` and capped retry limits to prevent rapid-fire API ban triggers.
+  - Sanitized `Client-Metadata` headers and request metadata to match official Antigravity IDE specs, stripping anomalous duplicate snake_case/camelCase keys.
+  - Added explicit `TOS_VIOLATION` detection in `AntigravityExecutor.parseError` with actionable appeal guidance and official link (`https://forms.gle/hGzM9MEUv2azZsrb9`).
+  - Restored clean native `node:test` suite in `tests/unit/antigravity-shield-protections.test.js` (10/10 PASS).
+
+### Features & Fixes — FreePI Provider, Nous OAuth Test & Circuit Breaker Model Isolation
+
+- **FreePI provider & dynamic free badge**:
+  - Integrated `freepi` as a dedicated free provider (`open-sse/providers/registry/freepi.js`, `open-sse/executors/freepi.js`, `src/lib/oauth/providers/freepi.js`, `open-sse/services/usage/freepi.js`).
+  - Added dynamic `FREE` badge reflection for live model status and set usage limits to unlimited.
+  - Added auto-retry mechanism in `FreePiExecutor` (`open-sse/executors/freepi.js`) for transient 429 concurrent limit (`one request at a time`) with 2.1s delay.
+  - Enforced strict conversation affinity in `src/sse/services/conversationAffinity.js` and prevented mid-conversation account rotation/fallback in `src/sse/handlers/chat.js` to stop FreePI `belongs to another free-pi account` rejections.
+  - Registered request-scoped error rules for FreePI model credit requirements and conversation ownership in `open-sse/config/errorConfig.js`.
+- **Nous provider connection test**:
+  - Registered `nous` in `OAUTH_TEST_CONFIG` (`src/app/api/providers/[id]/test/testUtils.js`) with custom token validation and refresh handler.
+  - Updated validation probe model from retired `poolside/laguna-xs-2.1:free` to active `upstage/solar-mini4:free` with multi-model fallback.
+- **Per-model circuit breaker & error isolation**:
+  - Fixed false global account lockouts in `src/sse/services/auth.js`: model-specific errors (HTTP 400 unsupported model on plan, HTTP 404/406, or HTTP 429 per-model rate limit) now quarantine only the requested model (`modelLock_${model}` and per-model cooldown) without tripping the global account circuit breaker or setting `testStatus: "unavailable"` on the connection in database.
+  - Succeeded requests immediately heal transient circuit breaker entries via `recordCircuitSuccess(connectionId)`.
+- **Fix ReadableStream locked error on streaming requests**:
+  - Enhanced `isEventStreamResponse` in `open-sse/transformer/jsonToStreamConverter.js` to recognize Responses-API and forceStream providers whose upstream frames omit explicit `text/event-stream` content-type.
+  - Fixed `open-sse/handlers/chatCore.js` to avoid reading and draining the response body when the upstream is an active stream, and ensured any unparseable JSON error returns cleanly rather than falling through to `handleStreamingResponse` with a locked body.
+  - Ensured explicit `content-type: text/event-stream` on re-assembled SSE bodies in `open-sse/executors/codex.js`.
+
+# v0.1.0 (2026-11-20)
+
+### Contributed — Naub (PR #4–#13), consolidated
+
+All Naub PRs are merged into `main`; this entry records them in one place for a clean changelog.
+
+- **OAuth / token refresh** (#13, #9, #10): zcode & glm OAuth token auto-refresh prevents 2-hour session expiry; Nous device-code flow registered in the OAuth modal + API routes; minimax-code device flow passes its PKCE code challenge.
+- **Features** (#12, #11): Nous quota & billing usage with minting-fallback retirement and quota UI cleanup; Antigravity prompt-trigger filter, detail-free 429 resilience, and circuit self-healing.
+- **MITM / transport** (#8, #6, #4): Gemini MITM tooling + batch proxy parser improvements; Antigravity identity rewrite normalized to decolua/9router behavior; `SSL_CERT_FILE` override removed so Go uses the native system CA store.
+- **Providers** (#7, #5): OpenCode folds conversation scope into a stable upstream session; internal Antigravity sandbox mirrors removed so 429s are no longer converted into 403s.
+
+### Fixed — Kiro client-version gate + AWS OIDC TLS handshake (upstream #5622 / #5613)
+
+- **Kiro identity**: every Kiro / Amazon Q call now identifies as Kiro IDE `1.4.154` (SDK `1.0.0`, `windows`, `10.0.26200`, node `22.21.1`) via one shared `buildKiroIdentityHeaders` builder — inference, model catalog, usage, profile lookups and API-key validation can no longer drift below Kiro's client-version floor and get `This version of Kiro is no longer supported`.
+- **AWS OIDC TLS**: default TLS ECDH curve list is now `X25519:prime256v1:secp384r1` so Identity Center / Builder ID token exchange stops resetting on an X25519-only handshake; `NINEROUTER_TLS_ECDH_CURVE` still overrides.
+- **Transport**: offer `X25519:prime256v1:secp384r1` in the TLS handshake instead of X25519 alone — AWS OIDC reset X25519-only handshakes, so adding a Kiro IAM Identity Center / Builder ID account failed with `fetch failed` (#5613). X25519 stays first; `NINEROUTER_TLS_ECDH_CURVE` still overrides the list.
+
 # v0.1.0 (2026-11-18)
 
 ### Fixed — login page stuck on "Loading…" after rebuilds (prod served a deleted build)

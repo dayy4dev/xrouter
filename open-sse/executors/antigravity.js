@@ -12,6 +12,9 @@ import { cloakUser, outgoing } from "../services/antigravityPromptCloak.js";
 import { executeViaAgyCli, resolveAgyTransport } from "./agyCliExecutor.js";
 import { refusedPromptHint } from "./antigravityUpstreamError.js";
 import { decide429, classify429 } from "../services/antigravity429Engine.js";
+import { ANTIGRAVITY_IDE_VERSION, ANTIGRAVITY_IDE_USER_AGENT } from "../providers/shared.js";
+import { antigravityTlsFetch } from "../services/antigravityTlsClient.js";
+import { isAntigravityQuotaDrained } from "../services/antigravityQuotaMonitor.js";
 
 function asRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null;
@@ -250,16 +253,44 @@ export class AntigravityExecutor extends BaseExecutor {
     super("antigravity", PROVIDERS.antigravity);
   }
 
-  // Parse Antigravity quota error to extract precise resetsAtMs from ErrorInfo/RetryInfo
-  // 403 (e.g. Google UberProxy HTML block page) is account/edge-level and
-  // identical across all Antigravity mirror hosts - cycling the 3 sandbox
-  // mirrors only adds ~90s of pointless retries. Veto fallback on 403.
   shouldRetry(status, urlIndex) {
     if (status === 403) return false;
     return status === HTTP_STATUS.RATE_LIMITED && urlIndex + 1 < this.getFallbackCount();
   }
 
   parseError(response, bodyText) {
+    if (response.status === 403 && bodyText) {
+      if (/TOS_VIOLATION|Terms of Service|disabled in this account/i.test(bodyText)) {
+        return {
+          status: 403,
+          message: "Google account suspended for Terms of Service violation. Submit an appeal at https://forms.gle/hGzM9MEUv2azZsrb9 or connect a different account.",
+          code: "TOS_VIOLATION",
+        };
+      }
+      if (/RESOURCE_EXHAUSTED|quota|rate\s*limit|exceeded/i.test(bodyText)) {
+        return {
+          status: 403,
+          message: "Google Antigravity quota exceeded for this account. Cooling down.",
+          code: "QUOTA_EXHAUSTED",
+          resetsAtMs: Date.now() + 120000,
+        };
+      }
+      if (typeof bodyText === "string" && (bodyText.includes("UberProxy") || bodyText.includes("&Uuml;berProxy") || bodyText.includes("berProxy: Error 403"))) {
+        return {
+          status: 403,
+          message: "Google edge blocked this account/IP (UberProxy 403). Wait, switch egress IP/proxy, or re-auth the account.",
+          code: "UPSTREAM_BLOCKED",
+        };
+      }
+      if (/permission|caller does not have permission|not found|unsupported_client/i.test(bodyText)) {
+        return {
+          status: 403,
+          message: "Google Antigravity permission or project error (403). Project ID may need re-provisioning.",
+          code: "PERMISSION_DENIED",
+        };
+      }
+    }
+
     if ((response.status === 429 || response.status === 409) && bodyText) {
       try {
         const json = JSON.parse(bodyText);
@@ -329,15 +360,33 @@ export class AntigravityExecutor extends BaseExecutor {
   // sessionId comes from transformRequest output; base.execute runs transformRequest before
   // buildHeaders, so we read it from instance state cached there (fallback: explicit arg).
   buildHeaders(credentials, stream = true, sessionId = null) {
+    const isLegacyFakePid = typeof credentials?.projectId === "string" &&
+      (/^(useful|bright|swift|calm|bold)-(fuze|wave|spark|flow|core)-[a-f0-9]+$/i.test(credentials.projectId) ||
+       /^cloudaicompanion-proj-[a-f0-9]+$/i.test(credentials.projectId));
+    const projectId = (!isLegacyFakePid && credentials?.projectId) || "aicode-consumers";
+
     return {
       "Content-Type": "application/json",
-      "Authorization": `Bearer ${credentials.accessToken}`,
-      "User-Agent": this.config.headers?.["User-Agent"] || ANTIGRAVITY_HEADERS["User-Agent"],
+      "Accept": stream ? "text/event-stream" : "application/json",
+      "Authorization": `Bearer ${credentials?.accessToken || ""}`,
+      "User-Agent": this.config.headers?.["User-Agent"] || ANTIGRAVITY_HEADERS["User-Agent"] || ANTIGRAVITY_IDE_USER_AGENT,
+      "Client-Metadata": JSON.stringify({
+        ideType: "ANTIGRAVITY",
+        ideName: "antigravity",
+        platform: "PLATFORM_UNSPECIFIED",
+        pluginType: "GEMINI",
+        ideVersion: ANTIGRAVITY_IDE_VERSION,
+      }),
+      "x-goog-user-project": projectId,
+      "x-request-source": "local",
     };
   }
 
   transformRequest(model, body, stream, credentials) {
-    const projectId = credentials?.projectId || this.generateProjectId();
+    const isLegacyFakePid = typeof credentials?.projectId === "string" &&
+      (/^(useful|bright|swift|calm|bold)-(fuze|wave|spark|flow|core)-[a-f0-9]+$/i.test(credentials.projectId) ||
+       /^cloudaicompanion-proj-[a-f0-9]+$/i.test(credentials.projectId));
+    const projectId = (!isLegacyFakePid && credentials?.projectId) || this.generateProjectId(credentials);
 
     // OpenAI clients may include stream_options even for non-streaming calls.
     // Google generateContent rejects that combination before processing the request.
@@ -565,7 +614,48 @@ export class AntigravityExecutor extends BaseExecutor {
         transport: "agy-cli",
       };
     }
-    return super.execute(input);
+
+    // Direct HTTP path — Safe Recipe: Proactive Quota Pre-check (skip depleted accounts before 429)
+    const connectionId = input.credentials?.connectionId || input.credentials?.email || "default";
+    if (input.credentials?.accessToken) {
+      try {
+        const { isDrained, resetTime } = await isAntigravityQuotaDrained(
+          input.credentials.accessToken,
+          input.model,
+          input.proxyOptions,
+          connectionId
+        );
+        if (isDrained) {
+          const cooldownMs = resetTime ? Math.max(30000, new Date(resetTime).getTime() - Date.now()) : 120000;
+          markConnectionQuotaExhausted(connectionId, cooldownMs, input.model);
+          const errBody = JSON.stringify({
+            error: {
+              message: `Google Antigravity quota depleted for model ${input.model} (remaining <= 2%). Skipping connection proactively to protect account.`,
+              code: "QUOTA_EXHAUSTED",
+              type: "rate_limit_error"
+            }
+          });
+          return {
+            response: new Response(errBody, {
+              status: 429,
+              headers: { "Content-Type": "application/json", "Retry-After": String(Math.ceil(cooldownMs / 1000)) }
+            }),
+            url: this.buildUrl(input.model, input.stream, 0, input.credentials),
+            headers: {},
+            transformedBody: input.body,
+          };
+        }
+      } catch (_) {
+        // Fail-open: proceed if quota check experiences transient network issue
+      }
+    }
+
+    // Direct HTTP path — Safe Recipe: BoringSSL TLS Impersonation via wreq-js
+    return super.execute({
+      ...input,
+      directFetch: antigravityTlsFetch,
+      directFetchProxy: true,
+    });
   }
 
   async refreshCredentials(credentials, log, proxyOptions = null) {
@@ -600,10 +690,8 @@ export class AntigravityExecutor extends BaseExecutor {
     }
   }
 
-  generateProjectId() {
-    const adj = ["useful", "bright", "swift", "calm", "bold"][Math.floor(Math.random() * 5)];
-    const noun = ["fuze", "wave", "spark", "flow", "core"][Math.floor(Math.random() * 5)];
-    return `${adj}-${noun}-${crypto.randomUUID().slice(0, 5)}`;
+  generateProjectId(credentials = null) {
+    return "aicode-consumers";
   }
 
   generateSessionId() {

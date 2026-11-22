@@ -488,7 +488,9 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
 
     // Ensure real project ID is available for providers that need it (P0 fix: cold miss)
-    if ((provider === "antigravity" || provider === "gemini-cli") && !refreshedCredentials.projectId) {
+    const isLegacyFakePid = typeof refreshedCredentials.projectId === "string" &&
+      /^(useful|bright|swift|calm|bold)-(fuze|wave|spark|flow|core)-[a-f0-9]+$/i.test(refreshedCredentials.projectId);
+    if ((provider === "antigravity" || provider === "gemini-cli") && (!refreshedCredentials.projectId || isLegacyFakePid)) {
       const pid = await getProjectIdForConnection(credentials.connectionId, refreshedCredentials.accessToken, provider);
       if (pid) {
         refreshedCredentials.projectId = pid;
@@ -616,6 +618,14 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       : (await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs)).shouldFallback;
 
     if (shouldFallback) {
+      // FreePI strictly prohibits account rotation mid-conversation.
+      // Do not fall back to another account if this is an existing conversation thread.
+      const isFreepi = provider === "freepi" || provider === "fp";
+      if (isFreepi && conversationKey) {
+        log.warn("FREEPI", `Prevented account rotation mid-conversation for ${credentials.connectionName || credentials.connectionId?.slice(0, 8)}`);
+        return result.response;
+      }
+
       log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} UNAVAILABLE (${result.status}) → NEXT ACCOUNT`);
       excludeConnectionIds.add(credentials.connectionId);
       if (conversationKey) clearAffinity(provider, conversationKey);
