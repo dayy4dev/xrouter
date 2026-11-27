@@ -1,3 +1,108 @@
+# v0.1.1 (2026-11-27)
+
+### Fixed — Providers UI: drop stale `FREE` badges when upstream removes a model
+
+- Symptom: after FreePI removed `deepseek-v4-flash` from `/client-version` (leaving 3 unlimited models), XRouter still showed 4 `FREE` badges on FreePI in the provider detail page and model picker.
+- Root cause: `dashboard/providers/[id]/page.js` and `ModelSelectModal.js` only updated `isFree` when `liveModel` was found in the fetched catalog; removed models returned `undefined` and fell back to static `model.isFree: true`.
+- Fix: `page.js` resolves missing built-in models to `isFree = false` whenever `suggestedModels` succeeds (`!suggestedModelsError && suggestedModels.length > 0`); `ModelSelectModal.js` resets `h.isFree = false` in its `freeCatalogModels` merge when `live === undefined`.
+- Verified by `npx next build` (Turbopack), `node scripts/copy-standalone-assets.mjs`, and live server health check on port `20128`.
+
+### Fixed — Antigravity: competing-client system fingerprints, 90s googleapis keep-alive, IDE 2.34.0
+
+- Symptom: bare `429 RESOURCE_EXHAUSTED` a few turns in whenever the system prompt carried Claude Code / Codex CLI harness text, and a cold TCP+TLS handshake (~100–200 ms) on every turn spaced more than ~4s apart.
+- Root cause: the backend fingerprints competing harness phrases inside `systemInstruction`, and `resolveKeepAliveTimeouts()` applied the 4s default to every host — including Google Frontend, which holds HTTP/1.1 sockets for minutes.
+- Fix: five new `ANTIGRAVITY_PROMPT_REWRITES` regex rules reword the harness phrases instead of deleting them, and the official 2.34.0 `ANTIGRAVITY_DEFAULT_SYSTEM` identity ships ahead of every request; `antigravity.js` applies the table to `systemInstruction.parts` and prunes empty parts.
+- Fix: `GOOGLE_KEEPALIVE_TIMEOUT_MS = 90_000` with `isGoogleApisHost()` in `runtimeConfig.js`; `resolveKeepAliveTimeouts(targetUrl)` and `getDirectDispatcher(insecure, targetUrl)` route the 90s window only to `*.googleapis.com`, with `FETCH_KEEPALIVE_TIMEOUT_MS` still authoritative.
+- Fix: `openai-to-gemini.js` treats `developer` as system and accumulates multiple system messages into `systemInstruction.parts`; spoofed IDE version bumped to `2.34.0` in `providers/shared.js` and `src/mitm/antigravityIdeVersion.js`.
+- Verified by `tests/unit/antigravity-prompt-rejection.test.js` and `tests/unit/antigravity-billing-header-rewrite.test.js`.
+
+### Fixed — FreePI: upstream client-version gate (`426`) and self-healing header
+
+- Symptom: `426 upgrade_required: your free-pi-cli 0.6.25 is below the required minimum (0.6.28)` took the whole pool down while the accounts were healthy.
+- Root cause: `x-client-version` was the hardcoded literal `0.6.25` in `open-sse/executors/freepi.js`, and the upstream raised the floor to 0.6.28.
+- Fix: mutable `cliVersion` defaulting to `0.6.28`, overridable via `FREEPI_CLI_VERSION` (upper case, spelling guarded by a test).
+- Fix: a `426` triggers `parseRequiredCliVersion()` → `compareVersions()` → header lift → single retry, so the next bump heals without a deploy; the provider registry header and the connection-test probe now share the same value.
+- Verified by `tests/unit/freepi-provider.test.js` plus a live 200 on three `fp/particle` and one `fp/deepseek-v4.1-flash` completions, no `426` in the journal since deploy.
+
+### Changed — connection touch throttling (`lastUsedAt` write churn)
+
+- Symptom: one SQLite transaction per routed request — measured 72.6 KB and 64 write syscalls per request including WAL churn.
+- Root cause: `lastUsedAt` was persisted on every request in both the strategy branch and the cache-affinity branch, even though least-loaded reads live queue depth and `lastUsedAt` is telemetry.
+- Fix: `src/sse/services/auth.js` `touchConnection()` throttles to one write per connection per `XR_CONNECTION_TOUCH_MS` (default 5000, `0` disables) and runs fire-and-forget; round-robin keeps its per-request write because `consecutiveUseCount` is routing input.
+- Fix: the cache-affinity branch routes through the same throttle (`01e9fe51`), without bumping `consecutiveUseCount`.
+- Verified by `tests/unit/freepi-provider.test.js`.
+
+### Fixed — FreePI: reasoning-only turns on a small output budget
+
+- Symptom: 23% of live requests (69/296) returned `finish_reason=length` with empty content.
+- Root cause: particle emits `reasoning_content` before content, so a small `max_tokens` is eaten by reasoning; reproduced at 30 and 60 (empty), fine at 120.
+- Fix: `FREEPI_MIN_MAX_TOKENS` (default 256, `0` disables) + `clampFreePiMaxTokens()` in `open-sse/executors/freepi.js` raise the budget inside `transformRequest()` and log the original value.
+- A floor rather than a retry: empty-stream detection would buffer every response, and a retry would double upstream usage on 23% of traffic.
+- Verified by the 30/60/120 reproduction and `tests/unit/freepi-provider.test.js`.
+
+### Fixed — FreePI: mid-thread account rotation (`403 belongs to another free-pi account`)
+
+- Symptom: the next turn of a pinned thread 403'd with "This conversation belongs to another free-pi account", and the dashboard offered round-robin for a provider that pins conversations.
+- Root cause: the dashboard exposed round-robin, a stored round-robin was honoured, and the rotation guard failed the turn instead of walking accounts.
+- Fix: round-robin is hidden for FreePI (stored value renders as least-loaded) and absorbed by the strategy branch with a warn-once; `errorConfig.js` gains `retryOther` on the pin error so the gateway falls back to the owning account with no cooldown and no lock.
+- Verified by `tests/unit/freepi-provider.test.js` — 48 passing, covering the error rule and the strategy override.
+
+# v0.1.1 (2026-11-25)
+
+### Added — FreePI Arena Multi-Model Parallel Streaming & Deadlock Safeguards
+
+- Model-isolated conversation affinity via `${targetModel}\0` anchor prefix in `deriveConversationKey`.
+- Dynamic single-turn affinity release when a FreePI account slot is busy, rerouting turns to idle connections.
+- 60s stream inactivity watchdog timer (`STREAM_INACTIVITY_TIMEOUT_MS`) and client abort listener in `wrapStreamWithQueueLock`.
+- Fixed `ReferenceError: body is not defined` by passing `body` into `getProviderCredentials`.
+- Added unit test suite `tests/unit/freepi-parallel-stream.test.js`.
+
+### Added — FreePI Pool Metrics, Strategy Selector & Slot Reservation
+
+- Real-time pool telemetry endpoint `GET /api/providers/freepi/stats` and provider dashboard status panel.
+- Account dispatch strategy selector (`fill-first`, `round-robin`, `least-loaded` / slot-aware).
+- Selection-time slot reservation (`reserveFreePiSlot`) with TTL to eliminate account selection race conditions.
+- The standalone dashboard pool card was reverted again (`5958462e`, 141 deletions): telemetry lives in the connection list and the stats endpoint, the strategy selector stays.
+- Tunable post-stream settling delay via `FREEPI_SETTLING_DELAY_MS`.
+
+### Fixed — Documentation
+
+- Fixed installation script repository URL in `README.md`.
+
+# v0.1.1 (2026-11-24)
+
+### Fixed — Mistral Strict Chat Schema Reasoning Parameters
+
+- Implemented `"mistral"` thinking format suppressing `thinking` objects and clamping `reasoning_effort` to model capabilities.
+- Reordered `stripUnsupportedParams` after `injectReasoningContent` in `DefaultExecutor`, eliminating 422 errors on Mistral and 400 errors on Groq.
+- Added regression suite `tests/unit/mistral-strict-schema.test.js`.
+
+### Fixed — FreePI Device Flow Error Surfacing & Account Deduplication
+
+- Surfaced device flow error responses instead of hanging in a 15-minute polling loop on consent failures.
+- Bounded auth latency and honoured `retry_after` headers up to 60s.
+- Deduplicated account identity across login attempts to avoid multiple rows for the same account.
+
+### Added — FreePI Slot-Aware Routing & Resource Hygiene
+
+- SHA-256 hashed keys and 5-minute background sweeps for FreePI process state maps.
+- Replaced `/me/stats` health probes with real 1-token output verification.
+- Transparent admission control (429 without account cooldown on queue overflow/timeout).
+- Initial `least-loaded` dispatch strategy.
+
+### Fixed — Antigravity Prompt Guard False-Positive on Plain Requests
+
+- **A bare `RESOURCE_EXHAUSTED` (generic 429 message with no details) was unconditionally mapped to `HTTP 400` with `ANTIGRAVITY_PROMPT_REJECTED_MESSAGE`**, claiming the system prompt carried third-party agent fingerprints, even when the request carried no `systemInstruction` at all (such as model test pings from the dashboard or basic user turns).
+- `isAntigravityPromptRejection` now checks `hasSystemInstruction`. Plain requests preserve true upstream rate-limit status (`429`).
+
+### Refactored — OpenCode Daemon Deprecation
+
+- Removed the obsolete "Use Local Service Daemon" toggle from UI and cleaned up unused daemon bridge branches in executor. OpenCode routes natively via proxy pool.
+
+### Features — Decolua Core Integrations
+
+- Integrated AWS Quick protocol constants, Kiro CreateResponse protocol adapter, Gemini long decode, and hardened proxyFetch.
+
 # v0.1.0 (2026-11-14)
 
 ### Changed — Runtime upgraded to Next.js 16.4.2 / React 19.2.4

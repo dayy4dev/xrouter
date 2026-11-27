@@ -12,6 +12,20 @@ import { cloakUser, outgoing } from "../services/antigravityPromptCloak.js";
 import { executeViaAgyCli, resolveAgyTransport } from "./agyCliExecutor.js";
 import { refusedPromptHint } from "./antigravityUpstreamError.js";
 import { decide429, classify429 } from "../services/antigravity429Engine.js";
+import {
+  ANTIGRAVITY_PROMPT_REJECTED_MESSAGE,
+  isAntigravityPromptRejection,
+  moveSystemInstructionToContents,
+  readBodyOnce,
+} from "./antigravityPromptGuard.js";
+
+// Re-exported so tests and callers have one entry point for the whole guard.
+export {
+  ANTIGRAVITY_PROMPT_REJECTED_MESSAGE,
+  isAntigravityPromptRejection,
+  moveSystemInstructionToContents,
+  readBodyOnce,
+};
 import { ANTIGRAVITY_IDE_VERSION, ANTIGRAVITY_IDE_USER_AGENT } from "../providers/shared.js";
 import { antigravityTlsFetch } from "../services/antigravityTlsClient.js";
 import { isAntigravityQuotaDrained } from "../services/antigravityQuotaMonitor.js";
@@ -291,6 +305,16 @@ export class AntigravityExecutor extends BaseExecutor {
       }
     }
 
+    // Request-scoped rejection (bare 429, no quota detail): report it as a client-visible 400 only
+    // if the request actually carried a system prompt that could be fingerprinted/refused.
+    // Requests without a system prompt (such as model test pings) represent real upstream rate limiting.
+    const hasSystemInstruction = this._hasSystemInstruction !== undefined
+      ? this._hasSystemInstruction
+      : Boolean(this._lastRawSystemPrompt);
+    if (isAntigravityPromptRejection(response.status, bodyText, hasSystemInstruction)) {
+      return { status: HTTP_STATUS.BAD_REQUEST, message: ANTIGRAVITY_PROMPT_REJECTED_MESSAGE };
+    }
+
     if ((response.status === 429 || response.status === 409) && bodyText) {
       try {
         const json = JSON.parse(bodyText);
@@ -364,8 +388,18 @@ export class AntigravityExecutor extends BaseExecutor {
       (/^(useful|bright|swift|calm|bold)-(fuze|wave|spark|flow|core)-[a-f0-9]+$/i.test(credentials.projectId) ||
        /^cloudaicompanion-proj-[a-f0-9]+$/i.test(credentials.projectId));
     const projectId = (!isLegacyFakePid && credentials?.projectId) || "aicode-consumers";
+    // Only a real, user-owned GCP project may be billed through x-goog-user-project.
+    // "aicode-consumers" is Antigravity's internal consumer identifier (it still goes
+    // in the request body), NOT a Cloud project the caller can spend against — sending
+    // it as the quota project makes Google IAM reject the call with
+    // 403 USER_PROJECT_DENIED ("Caller does not have required permission to use
+    // project aicode-consumers"). Omitting the header lets the request bill against
+    // the project tied to the OAuth token instead.
+    const quotaProjectId = !isLegacyFakePid && typeof credentials?.projectId === "string"
+      ? credentials.projectId.trim()
+      : "";
 
-    return {
+    const headers = {
       "Content-Type": "application/json",
       "Accept": stream ? "text/event-stream" : "application/json",
       "Authorization": `Bearer ${credentials?.accessToken || ""}`,
@@ -377,9 +411,14 @@ export class AntigravityExecutor extends BaseExecutor {
         pluginType: "GEMINI",
         ideVersion: ANTIGRAVITY_IDE_VERSION,
       }),
-      "x-goog-user-project": projectId,
       "x-request-source": "local",
     };
+
+    if (quotaProjectId && quotaProjectId !== "aicode-consumers") {
+      headers["x-goog-user-project"] = quotaProjectId;
+    }
+
+    return headers;
   }
 
   transformRequest(model, body, stream, credentials) {
@@ -428,6 +467,9 @@ export class AntigravityExecutor extends BaseExecutor {
         sessionId,
         // No tools, no systemInstruction, no safetySettings for image gen
       };
+
+      this._lastRawSystemPrompt = undefined;
+      this._hasSystemInstruction = false;
 
       return {
         project: projectId,
@@ -518,12 +560,38 @@ export class AntigravityExecutor extends BaseExecutor {
     // Cache pre-cloaked system prompt for bare-429 refused-prompt diagnostics,
     // then apply full cloak.mjs parity (`outgoing()`) without mutating input.
     this._lastRawSystemPrompt = readSystemPromptText(requestWithoutTools);
+    this._hasSystemInstruction = Boolean(this._lastRawSystemPrompt);
     if (requestWithoutTools.systemInstruction !== undefined) {
       const normalizedSystem = normalizeAntigravitySystemInstruction(requestWithoutTools.systemInstruction);
       if (normalizedSystem === undefined) {
         delete requestWithoutTools.systemInstruction;
       } else {
         requestWithoutTools.systemInstruction = normalizedSystem;
+      }
+    }
+
+    // Rewrite competing-client branding in system prompts (e.g. Claude Code, Codex CLI,
+    // Hermes, OpenCode, OpenClaw) so Antigravity doesn't flag systemInstruction with a bare 429.
+    if (requestWithoutTools.systemInstruction?.parts) {
+      const rewrittenParts = [];
+      for (const part of requestWithoutTools.systemInstruction.parts) {
+        if (typeof part.text !== "string") {
+          rewrittenParts.push(part);
+          continue;
+        }
+        let text = part.text;
+        for (const { from, to } of ANTIGRAVITY_PROMPT_REWRITES) {
+          text = text.replaceAll(from, to);
+        }
+        if (text.trim()) rewrittenParts.push({ ...part, text });
+      }
+      if (rewrittenParts.length === 0) {
+        delete requestWithoutTools.systemInstruction;
+      } else {
+        requestWithoutTools.systemInstruction = {
+          ...requestWithoutTools.systemInstruction,
+          parts: rewrittenParts,
+        };
       }
     }
 
@@ -651,11 +719,32 @@ export class AntigravityExecutor extends BaseExecutor {
     }
 
     // Direct HTTP path — Safe Recipe: BoringSSL TLS Impersonation via wreq-js
-    return super.execute({
-      ...input,
+    const dispatch = (payload) => super.execute({
+      ...payload,
       directFetch: antigravityTlsFetch,
       directFetchProxy: true,
     });
+
+    let result = await dispatch(input);
+
+    // A prompt rejection means systemInstruction carries text Google fingerprints that
+    // ANTIGRAVITY_PROMPT_REWRITES does not cover yet. Antigravity only inspects
+    // systemInstruction, so retry once with that text moved into the first user turn: a new
+    // fingerprint then costs one extra round trip instead of failing every request. Image
+    // requests never send systemInstruction, so there is nothing to move for them.
+    if (result?.response?.status === HTTP_STATUS.RATE_LIMITED && !isImageModel(input.model)) {
+      const moved = moveSystemInstructionToContents(input.body);
+      if (moved && isAntigravityPromptRejection(result.response.status, await readBodyOnce(result.response))) {
+        (input.log?.warn || input.log?.info || (() => {})).call(
+          input.log,
+          "ANTIGRAVITY",
+          "System prompt rejected (fingerprinted third-party text not in ANTIGRAVITY_PROMPT_REWRITES); retrying with it in the first user turn"
+        );
+        result = await dispatch({ ...input, body: moved });
+      }
+    }
+
+    return result;
   }
 
   async refreshCredentials(credentials, log, proxyOptions = null) {
@@ -781,6 +870,12 @@ export class AntigravityExecutor extends BaseExecutor {
       retryMs = this.parseRetryFromErrorMessage(errorMessage);
     }
     if (retryMs) return retryMs <= MAX_RETRY_AFTER_MS ? retryMs : false;
+
+    // The same body is refused the same way every time — retries only add backoff delay.
+    const hasSystemInstruction = this._hasSystemInstruction !== undefined
+      ? this._hasSystemInstruction
+      : Boolean(this._lastRawSystemPrompt);
+    if (isAntigravityPromptRejection(response.status, bodyText, hasSystemInstruction)) return false;
 
     if (!this.isTransientAntigravityError(response.status, errorMessage)) return false;
 
