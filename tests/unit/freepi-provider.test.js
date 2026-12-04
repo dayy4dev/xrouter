@@ -776,3 +776,87 @@ test("FreePI affinity eviction keeps live conversations (behaviour, not source t
 
   delete process.env.XR_AFFINITY_MAX;
 });
+
+test("FreePI pin sentence arriving as a normal 200 is turned into a retryable 403", async (t) => {
+  const { peekStreamForPinMismatch, syntheticPinMismatch } = await import(
+    "../../open-sse/executors/freepi.js"
+  );
+
+  function sse(chunks) {
+    const enc = new TextEncoder();
+    return new Response(new ReadableStream({
+      start(c) {
+        for (const chunk of chunks) c.enqueue(enc.encode(chunk));
+        c.close();
+      },
+    }), { status: 200, headers: { "content-type": "text/event-stream" } });
+  }
+
+  await t.test("the policy sentence is detected in the first chunk", async () => {
+    const res = sse([
+      'data: {"choices":[{"delta":{"content":"This conversation belongs to another free-pi account. Sharing or rotating accounts isn' + "'" + 't allowed."}}]}\n\n',
+    ]);
+    const peek = await peekStreamForPinMismatch(res);
+    assert.equal(peek.matched, true, "must be recognised before the client renders it");
+    assert.equal(peek.response, null);
+  });
+
+  await t.test("real output is replayed byte for byte", async () => {
+    const payload = [
+      'data: {"choices":[{"delta":{"content":"Here is a long enough answer to stop the peek immediately, as designed."}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":" second part"}}]}\n\n',
+      "data: [DONE]\n\n",
+    ];
+    const peek = await peekStreamForPinMismatch(sse(payload));
+    assert.equal(peek.matched, false);
+    const text = await peek.response.text();
+    assert.equal(text, payload.join(""), "nothing may be dropped or reordered");
+  });
+
+  await t.test("the synthetic error is a 403 the fallback path already understands", async () => {
+    const res = syntheticPinMismatch();
+    assert.equal(res.status, 403);
+    const body = await res.json();
+    assert.ok(body.error.message.includes("belongs to another free-pi account"));
+    const { checkFallbackError } = await import("../../open-sse/services/accountFallback.js");
+    const decision = checkFallbackError(403, body.error.message, 0, "freepi");
+    assert.equal(decision.retryOther, true, "chat.js must rotate accounts on it");
+    assert.equal(decision.cooldownMs, 0, "and must not cool the account down");
+  });
+});
+
+test("FreePI pin peek does not sit on a real turn, and never hangs a silent upstream", async (t) => {
+  const { peekStreamForPinMismatch } = await import("../../open-sse/executors/freepi.js");
+  const enc = new TextEncoder();
+
+  function sse(chunks, delayMs = 0) {
+    return new Response(new ReadableStream({
+      async start(c) {
+        if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+        for (const chunk of chunks) { c.enqueue(enc.encode(chunk)); }
+        c.close();
+      },
+    }), { status: 200, headers: { "content-type": "text/event-stream" } });
+  }
+
+  await t.test("reasoning deltas release the stream immediately", async () => {
+    const payload = [
+      'data: {"choices":[{"delta":{"reasoning_content":"Thinking about the request for a while before answering"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"Here is the answer, long enough to matter."}}]}\n\n',
+      "data: [DONE]\n\n",
+    ];
+    const t0 = Date.now();
+    const peek = await peekStreamForPinMismatch(sse(payload));
+    const text = await peek.response.text();
+    assert.equal(peek.matched, false, "reasoning is not the policy sentence");
+    assert.equal(text, payload.join(""), "every byte is replayed");
+    assert.ok(Date.now() - t0 < 1000, "no waiting for a cap that never fills");
+  });
+
+  await t.test("a silent upstream times out instead of hanging the request", async () => {
+    const peek = await peekStreamForPinMismatch(sse([], 40), 8192, 10);
+    assert.equal(peek.matched, false);
+    assert.equal(peek.timedOut, true, "the peek must give up");
+    assert.equal(await peek.response.text(), "", "and still hand back a usable stream");
+  });
+});

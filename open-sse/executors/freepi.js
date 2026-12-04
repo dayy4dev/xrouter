@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import os from "node:os";
 import { DefaultExecutor } from "./default.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
+import { stripDsmlMarkup, createDsmlScrubber } from "../utils/dsmlToolCalls.js";
 
 // The upstream rejects requests from old clients: 426 upgrade_required with
 // "your free-pi-cli 0.6.25 is below the required minimum (0.6.28)". 0.6.28 is the
@@ -72,6 +73,36 @@ export function clampFreePiMaxTokens(body, minOut = FREEPI_MIN_MAX_TOKENS) {
   return { body: { ...body, [key]: minOut }, raisedFrom: requested };
 }
 const STREAM_INACTIVITY_TIMEOUT_MS = 60 * 1000; // 60s without chunk -> force abort
+
+/**
+ * The free-pi account answers 403 image_input_not_allowed for any prompt that carries
+ * an image part. That 403 used to cool the account down, so a single screenshot in a
+ * conversation took the whole model offline for two minutes. Drop the image parts and
+ * leave a short marker where they were: the model answers the text instead of failing
+ * the turn, and nothing is silently missing from the transcript.
+ */
+const IMAGE_PART_TYPES = new Set(["image_url", "image", "input_image", "image_base64"]);
+
+function stripImageParts(body) {
+  const messages = body?.messages;
+  if (!Array.isArray(messages)) return { body, dropped: 0 };
+  let dropped = 0;
+  const next = messages.map((msg) => {
+    if (!msg || !Array.isArray(msg.content)) return msg;
+    const kept = msg.content.filter((part) => {
+      const isImage = part && IMAGE_PART_TYPES.has(part.type);
+      if (isImage) dropped++;
+      return !isImage;
+    });
+    if (kept.length === msg.content.length) return msg;
+    return {
+      ...msg,
+      content: kept.length ? kept : [{ type: "text", text: "[image omitted: this free-pi account has no vision]" }],
+    };
+  });
+  return { body: dropped ? { ...body, messages: next } : body, dropped };
+}
+
 // A request that cannot get the slot within this budget fails with QUEUE_TIMEOUT
 // instead of hanging: the queue used to wait until the client aborted, which on a
 // 1200-token stream ahead of it means tens of seconds of silence.
@@ -626,6 +657,128 @@ export function wrapStreamWithQueueLock(response, releaseLock, signal = null) {
   }
 }
 
+
+// FreePI sometimes answers a request from the wrong account with 200 + this policy
+// sentence as the assistant message, instead of the 403 the API uses. A client then
+// renders it as the model's reply and repeats every turn. Match either shape.
+const PIN_MISMATCH_TEXT = "belongs to another free-pi account";
+// How long the peek may wait for the first byte before giving up and streaming normally.
+const PEEK_TIMEOUT_MS = 15000;
+
+export function syntheticPinMismatch() {
+  return new Response(
+    JSON.stringify({
+      error: {
+        message:
+          "This conversation belongs to another free-pi account. The router is switching to the account that owns it.",
+        type: "conversation_pin",
+        code: "conversation_pin",
+      },
+    }),
+    { status: 403, headers: { "content-type": "application/json" } },
+  );
+}
+
+/**
+ * Look at the first chunk(s) of a stream before the client sees them. If the upstream
+ * opened with the pin-mismatch sentence, hand back nothing so the caller can retry on
+ * another account; otherwise return a stream that replays exactly what was read.
+ */
+export async function peekStreamForPinMismatch(response, limit = 8192, timeoutMs = PEEK_TIMEOUT_MS) {
+  if (!response.body) return { response, matched: false };
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const chunks = [];
+  let text = "";
+  let total = 0;
+  let matched = false;
+  let pending = null;
+  let timedOut = false;
+
+  const withTimeout = () => {
+    let timer;
+    const guard = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("peek-timeout")), timeoutMs);
+      if (typeof timer.unref === "function") timer.unref();
+    });
+    return { guard, clear: () => clearTimeout(timer) };
+  };
+
+  try {
+    while (total < limit) {
+      const { guard, clear } = withTimeout();
+      let read;
+      try {
+        pending = reader.read();
+        read = await Promise.race([pending, guard]);
+      } catch {
+        // No first byte in time: stop peeking and let the normal streaming path report
+        // whatever comes next. The read stays in flight (never call read() twice on one
+        // reader) and the replay pump awaits it before continuing.
+        timedOut = true;
+        break;
+      } finally {
+        clear();
+      }
+      pending = null;
+      if (read.done) break;
+      chunks.push(read.value);
+      total += read.value.byteLength;
+      text += decoder.decode(read.value, { stream: true });
+      if (text.includes(PIN_MISMATCH_TEXT)) {
+        matched = true;
+        break;
+      }
+      // Anything the model actually wrote — reasoning or content — means this is a real
+      // turn, so stop sitting on the stream. Only a policy-only body stays quiet.
+      if (/"delta"\s*:\s*\{[^}]*"(content|reasoning_content|text)"\s*:\s*"[^"]{20,}/.test(text)) break;
+      if (/"content"\s*:\s*"[^"]{20,}/.test(text)) break;
+    }
+  } catch {
+    // A read error only ends the peek; the replay stream reports it normally.
+  }
+
+  if (matched) {
+    try { await reader.cancel(); } catch {}
+    return { response: null, matched: true };
+  }
+
+  const replay = new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      (async () => {
+        try {
+          // Finish the read that was still in flight when the peek stopped.
+          let next = pending ? await pending : null;
+          for (;;) {
+            if (next) {
+              if (next.done) break;
+              controller.enqueue(next.value);
+            }
+            next = await reader.read();
+          }
+          controller.close();
+        } catch (err) {
+          try { controller.error(err); } catch {}
+        }
+      })();
+    },
+    cancel(reason) {
+      try { reader.cancel(reason); } catch {}
+    },
+  });
+
+  return {
+    response: new Response(replay, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    }),
+    matched: false,
+    timedOut,
+  };
+}
+
 export class FreePiExecutor extends DefaultExecutor {
   constructor() {
     super("freepi");
@@ -637,7 +790,11 @@ export class FreePiExecutor extends DefaultExecutor {
     if (raisedFrom != null) {
       console.log(`[FREEPI] raised max_tokens ${raisedFrom} → ${FREEPI_MIN_MAX_TOKENS} (reasoning would have consumed the budget)`);
     }
-    return adjusted;
+    const { body: textOnly, dropped } = stripImageParts(adjusted);
+    if (dropped) {
+      console.log(`[FREEPI] stripped ${dropped} image part(s): this account has no vision`);
+    }
+    return textOnly;
   }
 
   buildHeaders(credentials, stream = true, url, model, body) {
@@ -784,9 +941,17 @@ export class FreePiExecutor extends DefaultExecutor {
 
       if (result?.response?.status === 401) counters.authFailures += 1;
 
-      // 4. If streaming response is successful, wrap stream so lock is held until stream completion
+      // 4. A pin-mismatch sentence can arrive as a normal 200. Turn it into the 403 the
+      //    fallback path already understands, before anything reaches the client.
       if (result?.response?.ok && result.response.body) {
-        result.response = wrapStreamWithQueueLock(result.response, releaseLock, signal);
+        const peek = await peekStreamForPinMismatch(result.response);
+        if (peek.matched) {
+          log?.warn?.("FREEPI", "Upstream opened with the conversation-pin sentence → retrying on the owning account");
+          counters.pinTextMatches = (counters.pinTextMatches || 0) + 1;
+          releaseLock();
+          return { response: syntheticPinMismatch() };
+        }
+        result.response = wrapStreamWithQueueLock(peek.response, releaseLock, signal);
         return result;
       }
 
